@@ -1,5 +1,10 @@
+// The filter tree in `web::api` (one combinator chain per route) nests deeper
+// than rustc's default trait-solver recursion limit allows in release builds.
+#![recursion_limit = "256"]
+
 mod cli;
 mod config;
+mod engine;
 mod gpu;
 mod llama;
 mod models;
@@ -78,6 +83,9 @@ async fn main() -> Result<()> {
         let count = state.discovered_models.lock().unwrap().len();
         println!("[info] Discovered {count} models in {}", dir.display());
     }
+
+    // Start the engine supervisor (owns launched inference-server children)
+    engine::start(state.clone());
 
     // Detect and start GPU poller
     let backend = gpu::detect_backend(&app_config.gpu_backend);
