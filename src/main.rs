@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod gpu;
+mod host;
 mod llama;
 mod models;
 mod presets;
@@ -14,6 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 const GPU_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const HOST_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -90,6 +92,19 @@ async fn main() -> Result<()> {
                     Err(e) => eprintln!("[error] GPU metrics: {e}"),
                 }
                 thread::sleep(GPU_POLL_INTERVAL);
+            }
+        });
+    }
+
+    // Host CPU and memory poller
+    {
+        let host = state.host_metrics.clone();
+        thread::spawn(move || {
+            let mut poller = host::HostPoller::new();
+            loop {
+                let sample = poller.sample();
+                *host.lock().unwrap() = sample;
+                thread::sleep(HOST_POLL_INTERVAL);
             }
         });
     }
