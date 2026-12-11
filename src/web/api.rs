@@ -3,9 +3,10 @@ use std::sync::Arc;
 use warp::Filter;
 
 use crate::config::AppConfig;
+use crate::engine::{self, EngineKind, LaunchSpec};
 use crate::gpu::env::{self as gpu_env, GPU_ARCHITECTURES, GpuEnv};
 use crate::llama::server::{self, ServerConfig};
-use crate::models;
+use crate::models::{self, meta, vram};
 use crate::presets::{self, ModelPreset};
 use crate::state::{self as app_state, AppState, UiSettings};
 
@@ -27,7 +28,15 @@ pub fn api_routes(
     let get_settings = api_get_settings(state.clone());
     let put_settings = api_put_settings(state.clone());
     let browse = api_browse();
-    let chat = api_chat(state);
+    let chat = api_chat(state.clone());
+    let engine_start = api_engine_start();
+    let engine_stop = api_engine_stop();
+    let engine_nodes = api_engine_nodes(state.clone());
+    let engine_log = api_engine_log();
+    let engine_bench = api_engine_bench();
+    let engine_orphans = api_engine_orphans(state.clone());
+    let engine_reap = api_engine_reap(state);
+    let model_info = api_model_info();
 
     start
         .or(stop)
@@ -44,6 +53,14 @@ pub fn api_routes(
         .or(get_settings)
         .or(browse)
         .or(chat)
+        .or(engine_start)
+        .or(engine_stop)
+        .or(engine_nodes)
+        .or(engine_log)
+        .or(engine_bench)
+        .or(engine_orphans)
+        .or(engine_reap)
+        .or(model_info)
 }
 
 fn api_start(
@@ -459,4 +476,169 @@ fn api_chat(
                 }
             },
         )
+}
+
+/// Request an engine launch: `POST /api/engine/start` with a [`LaunchSpec`].
+fn api_engine_start() -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone
+{
+    warp::path!("api" / "engine" / "start")
+        .and(warp::post())
+        .and(warp::body::json())
+        .map(|spec: LaunchSpec| {
+            let id = spec.id;
+            engine::request_launch(spec);
+            warp::reply::json(&serde_json::json!({"ok": true, "id": id}))
+        })
+}
+
+#[derive(serde::Deserialize)]
+struct NodeId {
+    id: u64,
+}
+
+/// Stop a supervised engine: `POST /api/engine/stop` with `{"id": n}`.
+fn api_engine_stop() -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone
+{
+    warp::path!("api" / "engine" / "stop")
+        .and(warp::post())
+        .and(warp::body::json())
+        .map(|body: NodeId| {
+            engine::request_stop(body.id);
+            warp::reply::json(&serde_json::json!({"ok": true, "id": body.id}))
+        })
+}
+
+/// Every supervised node, by id: `GET /api/engine/nodes`.
+fn api_engine_nodes(
+    state: AppState,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("api" / "engine" / "nodes")
+        .and(warp::get())
+        .map(move || warp::reply::json(&engine::nodes(&state)))
+}
+
+/// Tail of a node's child log: `GET /api/engine/log?id=0&max=4096`.
+fn api_engine_log() -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("api" / "engine" / "log")
+        .and(warp::get())
+        .and(warp::query::<std::collections::HashMap<String, String>>())
+        .map(|query: std::collections::HashMap<String, String>| {
+            let id = query
+                .get("id")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let max = query
+                .get("max")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4096);
+            warp::reply::json(&serde_json::json!({"id": id, "log": engine::log_tail(id, max)}))
+        })
+}
+
+#[derive(serde::Deserialize)]
+struct BenchRequest {
+    port: u16,
+}
+
+/// Run the pp/tg benchmark suite against a running server: `POST /api/engine/bench`.
+///
+/// The ported monitor wrote rows into its reactive node state as they landed; an
+/// HTTP caller has nothing to render, so the suite runs off the async workers and
+/// the rows come back in the response.
+fn api_engine_bench() -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone
+{
+    warp::path!("api" / "engine" / "bench")
+        .and(warp::post())
+        .and(warp::body::json())
+        .and_then(|body: BenchRequest| async move {
+            let rows =
+                tokio::task::spawn_blocking(move || engine::telemetry::bench_suite(body.port))
+                    .await
+                    .map_err(|_| warp::reject::reject())?;
+            Ok::<_, warp::Rejection>(warp::reply::json(
+                &serde_json::json!({"ok": true, "rows": rows}),
+            ))
+        })
+}
+
+/// Engine processes this monitor does not own: `GET /api/engine/orphans`.
+fn api_engine_orphans(
+    state: AppState,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("api" / "engine" / "orphans")
+        .and(warp::get())
+        .map(move || {
+            let orphans = state.orphans.lock().unwrap().clone();
+            warp::reply::json(&orphans)
+        })
+}
+
+#[derive(serde::Deserialize)]
+struct OrphanPid {
+    pid: u32,
+}
+
+/// Kill an orphan engine process: `POST /api/engine/orphans/reap` with `{"pid": n}`.
+fn api_engine_reap(
+    state: AppState,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("api" / "engine" / "orphans" / "reap")
+        .and(warp::post())
+        .and(warp::body::json())
+        .map(move |body: OrphanPid| {
+            engine::request_kill(body.pid);
+            state.orphans.lock().unwrap().retain(|o| o.pid != body.pid);
+            warp::reply::json(&serde_json::json!({"ok": true, "pid": body.pid}))
+        })
+}
+
+/// Model metadata + VRAM estimate + largest fitting context for one model:
+/// `GET /api/model-info?path=…&ctx=8192&engine=llamacpp&cache=q8_0&budget=24000`.
+///
+/// This is where the ported `modelmeta` and `vram` modules are reachable from the
+/// app: the web UI can ask what a model needs before a preset is started.
+fn api_model_info() -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("api" / "model-info")
+        .and(warp::get())
+        .and(warp::query::<std::collections::HashMap<String, String>>())
+        .map(|query: std::collections::HashMap<String, String>| {
+            let path = query.get("path").cloned().unwrap_or_default();
+            let number = |key: &str| -> Option<f64> { query.get(key)?.parse().ok() };
+            let engine = match query.get("engine").map(String::as_str) {
+                Some("flambeau") => EngineKind::Flambeau,
+                Some("vllm") => EngineKind::Vllm,
+                _ => EngineKind::LlamaCpp,
+            };
+            let params = vram::EngineParams {
+                engine,
+                cache_elt_bytes: vram::cache_elt_bytes(
+                    query.get("cache").map_or("f16", String::as_str),
+                ),
+                capacity_mb: number("capacity").unwrap_or(0.0),
+                gpu_util: number("util").unwrap_or(0.9),
+                extra_mb: number("extra").unwrap_or(0.0),
+            };
+            let budget_mb = number("budget").unwrap_or(params.capacity_mb);
+            let ctx = query
+                .get("ctx")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0);
+
+            match meta::read(&path, path.ends_with(".gguf")) {
+                Some(found) => {
+                    let usage = vram::estimate(&found, ctx, params);
+                    warp::reply::json(&serde_json::json!({
+                        "ok": true,
+                        "meta": found,
+                        "usage": usage,
+                        "total_mb": usage.total_mb(),
+                        "fit_ctx": vram::fit_ctx(&found, budget_mb, params),
+                    }))
+                }
+                None => warp::reply::json(&serde_json::json!({
+                    "ok": false,
+                    "error": "no metadata for this path (expected a GGUF file or a HuggingFace directory)",
+                })),
+            }
+        })
 }

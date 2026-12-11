@@ -1,3 +1,6 @@
+pub mod meta;
+pub mod vram;
+
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
